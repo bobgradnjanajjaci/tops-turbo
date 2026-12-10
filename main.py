@@ -500,6 +500,7 @@ client = SMMFrogClient(engine=engine)
 
 JOB_STATE: Dict[str, Any] = {
     "running": False,
+    "active_jobs": 0,
     "status_label": "Spreman",
     "total_videos": 0,
     "completed_videos": 0,
@@ -519,6 +520,7 @@ def _now_str() -> str:
 
 
 def _run_batch_job(video_urls: List[str], count_per_video: int, min_delay: float, max_delay: float) -> None:
+    had_error = False
     try:
         for idx, url in enumerate(video_urls):
             with JOB_LOCK:
@@ -557,17 +559,19 @@ def _run_batch_job(video_urls: List[str], count_per_video: int, min_delay: float
                 with JOB_LOCK:
                     JOB_STATE["status_label"] = f"Pauza {delay}s prije sljedećeg videa..."
                 time.sleep(delay)
-
-        with JOB_LOCK:
-            JOB_STATE["status_label"] = "Završeno"
-            JOB_STATE["current_video"] = ""
     except Exception as exc:
+        had_error = True
         with JOB_LOCK:
             JOB_STATE["last_error"] = str(exc)
             JOB_STATE["status_label"] = "Greška"
     finally:
         with JOB_LOCK:
-            JOB_STATE["running"] = False
+            JOB_STATE["active_jobs"] = max(0, JOB_STATE["active_jobs"] - 1)
+            if JOB_STATE["active_jobs"] == 0:
+                JOB_STATE["running"] = False
+                JOB_STATE["current_video"] = ""
+                if not had_error:
+                    JOB_STATE["status_label"] = "Završeno"
 
 
 DASHBOARD_HTML = """<!doctype html>
@@ -746,6 +750,8 @@ DASHBOARD_HTML = """<!doctype html>
   </div>
 
   <script>
+    let pollTimer = null;
+
     function getUrls() {
       return document.getElementById('urls').value.split('\\n').map(s => s.trim()).filter(Boolean);
     }
@@ -840,6 +846,10 @@ DASHBOARD_HTML = """<!doctype html>
     }
 
     async function pollStatus() {
+      if (pollTimer) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
       try {
         const r = await fetch('/status');
         const data = await r.json();
@@ -862,12 +872,12 @@ DASHBOARD_HTML = """<!doctype html>
         }
 
         if (data.running) {
-          setTimeout(pollStatus, 2000);
+          pollTimer = setTimeout(pollStatus, 2000);
         } else {
           checkBalance();
         }
       } catch (e) {
-        setTimeout(pollStatus, 3000);
+        pollTimer = setTimeout(pollStatus, 3000);
       }
     }
 
@@ -929,17 +939,23 @@ def api_send():
         return jsonify({"error": "Unesi bar jedan TikTok URL"}), 400
 
     with JOB_LOCK:
-        if JOB_STATE["running"]:
-            return jsonify({"error": "Slanje je već u toku"}), 409
-        JOB_STATE["running"] = True
-        JOB_STATE["status_label"] = "Pokrećem..."
-        JOB_STATE["total_videos"] = len(urls)
-        JOB_STATE["completed_videos"] = 0
-        JOB_STATE["target_comments"] = len(urls) * count
-        JOB_STATE["sent_comments"] = 0
-        JOB_STATE["current_video"] = ""
-        JOB_STATE["results"] = []
-        JOB_STATE["last_error"] = None
+        if not JOB_STATE["running"]:
+            JOB_STATE["running"] = True
+            JOB_STATE["status_label"] = "Pokrećem..."
+            JOB_STATE["total_videos"] = len(urls)
+            JOB_STATE["completed_videos"] = 0
+            JOB_STATE["target_comments"] = len(urls) * count
+            JOB_STATE["sent_comments"] = 0
+            JOB_STATE["current_video"] = ""
+            JOB_STATE["results"] = []
+            JOB_STATE["last_error"] = None
+        else:
+            JOB_STATE["total_videos"] += len(urls)
+            JOB_STATE["target_comments"] += len(urls) * count
+        JOB_STATE["active_jobs"] += 1
+        active_jobs = JOB_STATE["active_jobs"]
+        total_videos = JOB_STATE["total_videos"]
+        target_comments = JOB_STATE["target_comments"]
 
     t = threading.Thread(
         target=_run_batch_job,
@@ -949,8 +965,9 @@ def api_send():
     t.start()
     return jsonify({
         "started": True,
-        "total_videos": len(urls),
-        "target_comments": len(urls) * count,
+        "active_jobs": active_jobs,
+        "total_videos": total_videos,
+        "target_comments": target_comments,
         "count_per_video": count,
     })
 
